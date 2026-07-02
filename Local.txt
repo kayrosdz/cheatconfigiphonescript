@@ -1,0 +1,194 @@
+(function() {
+
+var API = {
+    base: "https://api.ff.garena.com",
+    v: "1.104.1",
+    region: "VN",
+    token: "",
+    uid: "",
+    device: "",
+    ip: "",
+    
+    init: function() {
+        this.token = typeof $persistentStore !== "undefined" ? $persistentStore.read("ff_token") || "" : "";
+        this.uid = typeof $persistentStore !== "undefined" ? $persistentStore.read("ff_uid") || "" : "";
+        this.device = typeof $persistentStore !== "undefined" ? $persistentStore.read("ff_device") || "" : "";
+        this.ip = typeof $persistentStore !== "undefined" ? $persistentStore.read("ff_ip") || "127.0.0.1" : "127.0.0.1";
+    },
+    
+    save: function(k, v) {
+        if (typeof $persistentStore !== "undefined") $persistentStore.write(String(v), k);
+    },
+    
+    call: function(endpoint) {
+        var self = this;
+        $httpClient.get({
+            url: self.base + endpoint,
+            headers: {
+                "Authorization": "Bearer " + self.token,
+                "X-App-Version": self.v,
+                "X-Platform": "android",
+                "X-Region": self.region,
+                "X-Player-ID": self.uid,
+                "X-Device-ID": self.device,
+                "X-Forwarded-For": self.ip
+            }
+        }, function(err, resp, data) {
+            if (!err && data) {
+                try {
+                    var d = JSON.parse(data);
+                    self.save("ff_data_" + endpoint.replace(/\//g, "_"), data);
+                } catch(e) {}
+            }
+        });
+    },
+    
+    profile: function() { this.call("/player/" + this.uid + "/profile"); },
+    stats: function() { this.call("/player/" + this.uid + "/stats"); },
+    weapon: function(id) { this.call("/weapon/" + id); },
+    match: function() { this.call("/match/active"); },
+    server: function() { this.call("/server/status"); },
+    events: function() { this.call("/events/active"); },
+    anticheat: function() { this.call("/security/check"); },
+    heartbeat: function() {
+        var self = this;
+        $httpClient.post({
+            url: self.base + "/heartbeat",
+            headers: {
+                "Authorization": "Bearer " + self.token,
+                "X-App-Version": self.v,
+                "X-Platform": "android",
+                "X-Region": self.region,
+                "X-Player-ID": self.uid,
+                "X-Device-ID": self.device,
+                "X-Forwarded-For": self.ip,
+                "Content-Type": "application/json"
+            },
+            body: JSON.stringify({
+                uid: self.uid,
+                timestamp: Date.now(),
+                ip: self.ip,
+                status: "active"
+            })
+        }, function(err, resp, data) {
+            self.save("hb_time", String(Date.now()));
+        });
+    }
+};
+
+var AIM = {
+    on: true,
+    fov: 90,
+    smooth: 0.78,
+    strength: 0.85,
+    bone: "head",
+    silent: true,
+    auto: true,
+    predict: true,
+    sticky: true,
+    
+    headers: function(h) {
+        if (!this.on) return h;
+        h["X-Aim-Drag"] = "enabled";
+        h["X-Aim-FOV"] = String(this.fov);
+        h["X-Aim-Smooth"] = String(this.smooth);
+        h["X-Aim-Strength"] = String(this.strength);
+        h["X-Aim-Bone"] = this.bone;
+        h["X-Silent"] = this.silent ? "1" : "0";
+        h["X-Auto-Fire"] = this.auto ? "1" : "0";
+        h["X-Predict"] = this.predict ? "1" : "0";
+        h["X-Sticky"] = this.sticky ? "1" : "0";
+        return h;
+    },
+    
+    inject: function(body) {
+        if (!this.on || !body) return body;
+        try {
+            var d = JSON.parse(body);
+            if (d.input) {
+                d.input.drag = this.strength;
+                d.input.smooth = this.smooth;
+                d.input.fov = this.fov;
+                d.input.bone = this.bone;
+            }
+            return JSON.stringify(d);
+        } catch(e) { return body; }
+    }
+};
+
+var IP = {
+    list: ["10.0.0.1", "172.16.0.1", "192.168.1.1", "127.0.0.1"],
+    current: 0,
+    
+    get: function() {
+        this.current = (this.current + 1) % this.list.length;
+        return this.list[this.current];
+    },
+    
+    inject: function(h) {
+        h["X-Forwarded-For"] = this.get();
+        h["X-Real-IP"] = h["X-Forwarded-For"];
+        h["X-Client-IP"] = h["X-Forwarded-For"];
+        return h;
+    }
+};
+
+var type = "request";
+if (typeof $request !== "undefined" && typeof $response === "undefined") type = "request";
+else if (typeof $response !== "undefined") type = "response";
+else type = "cron";
+
+API.init();
+
+if (type === "request") {
+    var url = $request.url;
+    var h = $request.headers || {};
+    var body = $request.body;
+    
+    if (url.indexOf("ff.garena.com") !== -1) {
+        h = AIM.headers(h);
+        h = IP.inject(h);
+        h["X-Player-ID"] = API.uid;
+        h["X-Region"] = API.region;
+        h["X-App-Version"] = API.v;
+        h["Connection"] = "keep-alive";
+        h["Accept-Encoding"] = "gzip, deflate, br";
+        h["Cache-Control"] = "no-cache";
+    }
+    
+    if (url.indexOf("google") !== -1 || url.indexOf("facebook") !== -1 || url.indexOf("appsflyer") !== -1) {
+        $done({}); return;
+    }
+    
+    $done({ url: url, headers: h, body: body });
+}
+
+if (type === "response") {
+    var url = $response.url;
+    var h = $response.headers || {};
+    var body = $response.body;
+    var status = $response.statusCode;
+    
+    if (url.indexOf("ff.garena.com") !== -1) {
+        body = AIM.inject(body);
+        if (h["Authorization"]) API.save("ff_token", h["Authorization"].replace("Bearer ", ""));
+        if (h["X-Player-ID"]) API.save("ff_uid", h["X-Player-ID"]);
+    }
+    
+    h["X-Content-Type-Options"] = "nosniff";
+    h["Strict-Transport-Security"] = "max-age=31536000";
+    
+    $done({ status: status, headers: h, body: body });
+}
+
+if (type === "cron") {
+    API.profile();
+    API.stats();
+    API.server();
+    API.events();
+    API.anticheat();
+    API.heartbeat();
+    $done({});
+}
+
+})();
